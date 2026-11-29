@@ -13,6 +13,7 @@
 	let titleGenerationModel = $state<string | null>(null);
 	let contextCompactionModel = $state<string | null>(null);
 	let compactTokenThreshold = $state(80000);
+	let maxUploadMb = $state(10);
 
 	onMount(async () => {
 		try {
@@ -29,6 +30,7 @@
 					? config['chat.context_compaction.model']
 					: null;
 			compactTokenThreshold = Number(config['chat.compact_token_threshold']) || 80000;
+			maxUploadMb = Number(config['files.max_upload_mb']) || 10;
 		} catch {
 			toast.error($t('admin.failedToLoadConfig'));
 		} finally {
@@ -43,7 +45,8 @@
 				'chat.title_generation.enabled': titleGenerationEnabled,
 				'chat.title_generation.model': titleGenerationModel,
 				'chat.context_compaction.model': contextCompactionModel,
-				'chat.compact_token_threshold': Math.max(10000, Number(compactTokenThreshold) || 80000)
+				'chat.compact_token_threshold': Math.max(10000, Number(compactTokenThreshold) || 80000),
+				'files.max_upload_mb': Math.min(2048, Math.max(1, Math.round(Number(maxUploadMb) || 10)))
 			});
 			toast.success($t('settings.saved'));
 		} catch {
@@ -144,6 +147,32 @@
 					</div>
 					<p class="text-[0.6875rem] text-gray-400 dark:text-gray-600 mt-0.5">
 						{$t('admin.compactTokenThresholdHint')}
+					</p>
+				</div>
+			</div>
+
+			<h3 class="text-xs text-gray-400 dark:text-gray-600 mb-2 mt-5">
+				{$t('admin.attachments')}
+			</h3>
+			<div class="flex flex-col gap-2.5">
+				<div>
+					<label class="text-xs text-gray-600 dark:text-gray-400" for="max-upload-mb">
+						{$t('admin.maxUploadSize')}
+					</label>
+					<div class="flex items-center gap-1.5 mt-1">
+						<input
+							id="max-upload-mb"
+							type="number"
+							bind:value={maxUploadMb}
+							min="1"
+							max="2048"
+							step="1"
+							class="w-24 h-7 px-2 rounded-lg text-xs bg-gray-100 dark:bg-white/6 text-gray-700 dark:text-gray-300 border border-gray-200 dark:border-white/8 outline-none focus:border-blue-400 dark:focus:border-blue-500 transition-colors"
+						/>
+						<span class="text-[0.6875rem] text-gray-400 dark:text-gray-600">MB</span>
+					</div>
+					<p class="text-[0.6875rem] text-gray-400 dark:text-gray-600 mt-0.5">
+						{$t('admin.maxUploadSizeHint')}
 					</p>
 				</div>
 			</div>

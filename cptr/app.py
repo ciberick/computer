@@ -267,11 +267,14 @@ async def get_config():
     except Exception:
         version = "dev"
 
+    from cptr.routers.files import get_max_upload_mb
+
     return {
         "auth_mode": mode.value if hasattr(mode, "value") else str(mode),
         "needs_setup": needs_setup,
         "signup_enabled": signup_enabled,
         "version": version,
+        "max_upload_mb": await get_max_upload_mb(),
     }
 
 
