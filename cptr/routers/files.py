@@ -13,22 +13,53 @@ import os
 from fastapi import APIRouter, Request, UploadFile, File as FastAPIFile, HTTPException
 from fastapi.responses import Response
 
+from cptr.models import Config
 from cptr.models.files import File
 from cptr.utils.config import now_ms
 from cptr.utils.storage import get_storage
 
 router = APIRouter(prefix="/api/files", tags=["files"])
 
-# 10 MB max upload
-MAX_UPLOAD_SIZE = 10 * 1024 * 1024
+# Upload cap, in megabytes. Admins set it with the `files.max_upload_mb` config key
+# (PUT /api/admin/config, or Admin > Chat in the web UI); GET /api/config publishes it so
+# clients can check a file before sending it.
+DEFAULT_MAX_UPLOAD_MB = 10
+MAX_UPLOAD_MB_LIMIT = 2048
+CONFIG_KEY_MAX_UPLOAD_MB = "files.max_upload_mb"
+
+_READ_CHUNK = 1024 * 1024
+
+
+def _clamp_upload_mb(value: object) -> int:
+    """Whatever was stored, a usable whole number of megabytes."""
+    try:
+        mb = int(float(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_UPLOAD_MB
+    return max(1, min(MAX_UPLOAD_MB_LIMIT, mb))
+
+
+async def get_max_upload_mb() -> int:
+    """The configured upload cap in megabytes (default 10)."""
+    value = await Config.get(CONFIG_KEY_MAX_UPLOAD_MB)
+    return DEFAULT_MAX_UPLOAD_MB if value is None else _clamp_upload_mb(value)
 
 
 @router.post("")
 async def upload(request: Request, file: UploadFile = FastAPIFile(...)):
     """Upload a file. Returns { id, url }."""
-    data = await file.read()
-    if len(data) > MAX_UPLOAD_SIZE:
-        raise HTTPException(413, "File too large (max 10 MB)")
+    max_mb = await get_max_upload_mb()
+    max_bytes = max_mb * 1024 * 1024
+    # Read in chunks and stop as soon as the cap is passed, so an oversized file is
+    # refused without being held in memory whole.
+    chunks: list[bytes] = []
+    size = 0
+    while chunk := await file.read(_READ_CHUNK):
+        size += len(chunk)
+        if size > max_bytes:
+            raise HTTPException(413, f"File too large (max {max_mb} MB)")
+        chunks.append(chunk)
+    data = b"".join(chunks)
 
     user_id = getattr(request.state, "auth", None)
     user_id = user_id.user_id if user_id else None
