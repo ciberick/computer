@@ -22,6 +22,7 @@ from cptr.utils.agents.events import (
     AgentTextDelta,
     AgentToolUpdate,
 )
+from cptr.utils.agents.cursor_options import apply_model_and_options
 from cptr.utils.agents.prompts import turn_prompt_text
 from cptr.utils.identity import env_for, preexec_for
 
@@ -81,8 +82,8 @@ async def run_cursor_agent(
     )
     try:
         await client.start()
-        if model != "default":
-            await client.set_model(model)
+        # The model, then the chat's effort, fast mode and context, as Cursor's own picker sets them.
+        await apply_model_and_options(client, model, chat_params)
 
         prompt = turn_prompt_text(messages, system_prompt, resumed=bool(session_id))
 

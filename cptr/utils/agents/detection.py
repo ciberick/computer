@@ -66,7 +66,8 @@ class AgentDetection:
     message: str | None = None
     models: list[str] | None = None
     # Per model id, what the agent itself reports beyond the id: `display_name`, and
-    # `effort_levels` (a list, empty when the model takes none). Only Claude Code fills it.
+    # `effort_levels` (a list, empty when the model takes none). Claude Code and Cursor fill it;
+    # Cursor adds `effort_default`, `fast_default`, `context_options` and `context_default`.
     model_details: dict[str, dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -372,7 +373,8 @@ async def detect_profile(profile: dict[str, Any], refresh: bool = False) -> Agen
                 about.get("message"),
                 [],
             )
-        models = await _probe_cursor_models(command, profile)
+        listed = await _probe_cursor_models(command, profile)
+        models = [model_id for model_id, _ in listed or []]
         if not models:
             return AgentDetection(
                 "auth_unknown",
@@ -381,7 +383,10 @@ async def detect_profile(profile: dict[str, Any], refresh: bool = False) -> Agen
                 "Could not discover Cursor models. Check Cursor Agent login and CLI setup.",
                 [],
             )
-        return AgentDetection("ready", command, cursor_version, None, models)
+        details = {model_id: d for model_id, d in listed or [] if d}
+        return AgentDetection(
+            "ready", command, cursor_version, None, models, model_details=details or None
+        )
 
     if profile.get("agent") == "grok":
         models = await _probe_grok_models(command, profile)
@@ -626,8 +631,12 @@ async def _probe_cursor_about(command: str, profile: dict[str, Any]) -> dict[str
     return {"status": "ready", "version": version, "message": None}
 
 
-async def _probe_cursor_models(command: str, profile: dict[str, Any]) -> list[str] | None:
+async def _probe_cursor_models(
+    command: str, profile: dict[str, Any]
+) -> list[tuple[str, dict[str, Any]]] | None:
+    """Cursor's models, each with its picker options (effort, fast, context) as cptr details."""
     from cptr.utils.agents.acp import AcpClient
+    from cptr.utils.agents.cursor_options import model_details
 
     env = os.environ.copy()
     if profile.get("home"):
@@ -650,11 +659,11 @@ async def _probe_cursor_models(command: str, profile: dict[str, Any]) -> list[st
         result = await asyncio.wait_for(
             client.request("cursor/list_available_models", {}), timeout=5
         )
-        models = []
+        models: list[tuple[str, dict[str, Any]]] = []
         for item in result.get("models") or []:
-            if isinstance(item, dict) and isinstance(item.get("value"), str):
-                models.append(item["value"].strip())
-        return [model for model in models if model] or None
+            if isinstance(item, dict) and isinstance(item.get("value"), str) and item["value"].strip():
+                models.append((item["value"].strip(), model_details(item)))
+        return models or None
     except Exception:
         return None
     finally:
