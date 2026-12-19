@@ -252,6 +252,9 @@ async def run_claude_code_agent(
             "permission_mode": permission_mode,
             "env": env,
             "include_partial_messages": True,
+            # Work left in the background reports through turns of its own. Without this,
+            # reading stops at the first result and every later answer arrives one message late.
+            "wait_for_background_agents": True,
             "max_buffer_size": CLAUDE_CODE_MAX_BUFFER_SIZE,
             "stderr": stderr_tail.append,
         }
@@ -307,10 +310,18 @@ async def run_claude_code_agent(
             received_tool_call_ids: set[str] = set()
             received_text_delta = False
             received_thinking_delta = False
+            # One reply can span several turns of the CLI: ours, and those that background
+            # work starts before or after it.
+            replied = separate = answered = False
+            injected_error: str | None = None
 
             async for message in stream:
+                # A subagent's own words are not the reply. Its tool calls still show.
+                from_subagent = bool(getattr(message, "parent_tool_use_id", None))
                 event = getattr(message, "event", None)
                 if isinstance(event, dict):
+                    if from_subagent:
+                        continue
                     event_type = event.get("type")
                     if event_type == "content_block_delta":
                         delta = event.get("delta", {})
@@ -320,7 +331,10 @@ async def run_claude_code_agent(
                             ):
                                 text = delta["text"]
                                 if text:
-                                    received_text_delta = True
+                                    received_text_delta = replied = True
+                                    if separate:
+                                        separate = False
+                                        yield AgentTextDelta("\n\n")
                                     yield AgentTextDelta(text)
                             elif delta.get("type") == "thinking_delta" and isinstance(
                                 delta.get("thinking"), str
@@ -373,13 +387,17 @@ async def run_claude_code_agent(
                 if class_name == "AssistantMessage":
                     for block in getattr(message, "content", []) or []:
                         if block.__class__.__name__ == "TextBlock":
-                            if received_text_delta:
+                            if received_text_delta or from_subagent:
                                 continue
                             text = getattr(block, "text", "")
                             if text:
+                                replied = True
+                                if separate:
+                                    separate = False
+                                    yield AgentTextDelta("\n\n")
                                 yield AgentTextDelta(text)
                         elif block.__class__.__name__ == "ThinkingBlock":
-                            if received_thinking_delta:
+                            if received_thinking_delta or from_subagent:
                                 continue
                             text = getattr(block, "thinking", "")
                             if text:
@@ -407,11 +425,20 @@ async def run_claude_code_agent(
                                     output="",
                                 )
                 elif class_name == "ResultMessage":
+                    origin = getattr(message, "origin", None)
+                    injected = isinstance(origin, dict) and origin.get("kind") != "human"
                     if getattr(message, "is_error", False):
                         # An API error, max turns, an execution error: the CLI reports it here and
                         # then exits non-zero. Ending the turn as done would show an empty reply,
                         # or a partial one, as if it had succeeded.
-                        raise RuntimeError(_result_error_message(message))
+                        if not injected:
+                            raise RuntimeError(_result_error_message(message))
+                        # A background turn failing is not this message failing, unless
+                        # nothing else answers it.
+                        injected_error = _result_error_message(message)
+                        logger.warning("Claude Code background turn failed: %s", injected_error)
+                    else:
+                        answered = True
                     observed_session_id = (
                         getattr(message, "session_id", None) or observed_session_id
                     )
@@ -422,7 +449,13 @@ async def run_claude_code_agent(
                             "total_tokens": (raw_usage.get("input_tokens") or 0)
                             + (raw_usage.get("output_tokens") or 0),
                         }
-                    break
+                    # No break: the SDK ends the stream once this message has its answer and
+                    # no background agent is still working.
+                    received_text_delta = received_thinking_delta = False
+                    separate = replied
+
+            if injected_error and not answered:
+                raise RuntimeError(injected_error)
 
             if observed_session_id:
                 old_client = _claude_clients.pop(session_id, (None,))[0] if session_id else None
