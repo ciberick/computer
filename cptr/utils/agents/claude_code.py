@@ -12,6 +12,7 @@ from typing import Any, AsyncIterator
 
 from cptr.env import CLAUDE_CODE_MAX_BUFFER_SIZE
 from cptr.utils.agents.attachments import PreparedAgentAttachments
+from cptr.utils.agents.claude_auth import auth_generation
 from cptr.utils.agents.cptr_mcp import CptrMcpSpec
 from cptr.utils.agents.events import (
     AgentDone,
@@ -224,7 +225,18 @@ async def run_claude_code_agent(
     # Effort is a launch flag (`--effort`), so a change has to start a new CLI process.
     # MCP servers are fixed when the CLI starts, so enabling or changing them restarts it too.
     mcp_key = (cptr_mcp.url, cptr_mcp.token, cptr_mcp.tools) if cptr_mcp else None
-    cache_key = (workspace, command, home, extra_args, model, permission_mode, effort, mcp_key)
+    cache_key = (
+        workspace,
+        command,
+        home,
+        extra_args,
+        model,
+        permission_mode,
+        effort,
+        mcp_key,
+        # A new login has to reach chats whose CLI process is still running.
+        auth_generation(),
+    )
 
     session_id = None
     client = None

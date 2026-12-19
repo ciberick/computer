@@ -22,6 +22,8 @@ from cptr.utils.agents.models import (
     model_id_for_profile,
     normalize_agent_profiles,
 )
+from cptr.utils.agents.claude_auth import auth_status, claude_env
+from cptr.utils.config import AuthMode, get_auth_mode
 from cptr.utils.agents.opencode import opencode_server_url_candidates
 
 logger = logging.getLogger(__name__)
@@ -272,6 +274,15 @@ async def _run_probe(
     return proc.returncode or 0, text
 
 
+def resolve_claude_command(profile: dict[str, Any]) -> str | None:
+    """The `claude` binary detection would use for this profile."""
+    raw_command = str(profile.get("command") or "").strip() or "claude"
+    command = _resolve_command(raw_command)
+    if command is None and raw_command == "claude":
+        command = _find_claude_desktop_command()
+    return command
+
+
 async def detect_profile(profile: dict[str, Any], refresh: bool = False) -> AgentDetection:
     raw_command = str(profile.get("command") or "").strip()
     command = _resolve_command(raw_command)
@@ -324,6 +335,19 @@ async def detect_profile(profile: dict[str, Any], refresh: bool = False) -> Agen
                 command,
                 version,
                 "Python package claude-agent-sdk is not installed",
+                models,
+            )
+        # Only an explicit "signed out": a CLI that cannot say keeps the agent usable. Not in
+        # PAM mode, where each user has their own session and this answer is for everyone.
+        auth = None
+        if get_auth_mode() != AuthMode.PAM:
+            auth = await auth_status(command, claude_env(profile))
+        if auth is not None and not auth["loggedIn"]:
+            return AgentDetection(
+                "auth_unknown",
+                command,
+                version,
+                "Claude Code is not signed in. Sign in from the app or run `claude auth login`.",
                 models,
             )
         live = await _claude_live_models(command, profile, version, wait=refresh)

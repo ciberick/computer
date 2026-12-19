@@ -11,8 +11,19 @@ from cptr.routers.chat import invalidate_model_cache
 from cptr.models import User, Auth, Config
 from cptr.utils.config import AuthResult, _get_jwt_secret, check_access, hash_password, now_ms
 from cptr.utils.crypto import decrypt_key, encrypt_key, mask_key
-from cptr.utils.agents.detection import get_agent_status, invalidate_agent_detection_cache
-from cptr.utils.agents.models import save_agent_profiles
+from cptr.utils.agents import claude_auth
+from cptr.utils.agents.detection import (
+    get_agent_status,
+    invalidate_agent_detection_cache,
+    resolve_claude_command,
+)
+from cptr.utils.agents.models import (
+    default_agent_profiles,
+    get_raw_agent_profiles,
+    normalize_agent_profiles,
+    save_agent_profiles,
+)
+from cptr.utils.identity import IdentityUnavailable, identity_for_user_id, preexec_for
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -187,6 +198,102 @@ async def refresh_agents(request: Request):
     invalidate_agent_detection_cache(request.app.state)
     invalidate_model_cache(request.app.state)
     return await get_agent_status(request.app.state, refresh=True)
+
+
+# ── Claude Code sign-in ──────────────────────────────────────
+# Kept under its own prefix so the whole of it can be left out of the audit log: the request
+# body carries the login code.
+
+
+class AgentLoginCodeRequest(BaseModel):
+    code: str
+
+
+async def _claude_target(request: Request, profile_id: str):
+    """The admin asking, plus the Claude Code profile and how to run it for them."""
+    auth = require_admin(request)
+    raw = await get_raw_agent_profiles()
+    profiles = default_agent_profiles() if raw is None else normalize_agent_profiles(raw)
+    profile = next(
+        (p for p in profiles if p["id"] == profile_id and p["agent"] == "claude_code"), None
+    )
+    if profile is None:
+        raise HTTPException(404, "Claude Code agent profile not found")
+    command = resolve_claude_command(profile)
+    if command is None:
+        raise HTTPException(409, "Claude Code is not installed on this server")
+    try:
+        identity = await identity_for_user_id(auth.user_id)
+    except IdentityUnavailable as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    return auth, profile, command, identity
+
+
+async def _claude_auth_payload(profile: dict, command: str, identity) -> dict:
+    env = claude_auth.claude_env(profile, identity)
+    status = await claude_auth.auth_status(
+        command, env, preexec_for(identity) if identity.is_pam else None
+    )
+    status = status or {}
+    return {
+        "profile_id": profile["id"],
+        "name": profile.get("name"),
+        "logged_in": status.get("loggedIn"),
+        "auth_method": status.get("authMethod"),
+        "email": status.get("email"),
+        "subscription": status.get("subscriptionType"),
+        "env_override": claude_auth.overriding_env(env),
+    }
+
+
+@router.get("/agent-auth/{profile_id}")
+async def get_agent_auth(request: Request, profile_id: str):
+    """How Claude Code is signed in, as the chats of this profile see it."""
+    _, profile, command, identity = await _claude_target(request, profile_id)
+    return await _claude_auth_payload(profile, command, identity)
+
+
+@router.post("/agent-auth/{profile_id}/login")
+async def start_agent_login(request: Request, profile_id: str):
+    """Start `claude auth login` and hand back the URL to open."""
+    auth, profile, command, identity = await _claude_target(request, profile_id)
+    try:
+        return await claude_auth.start_login(
+            profile_id=profile_id,
+            owner_id=auth.user_id,
+            command=command,
+            profile=profile,
+            identity=identity,
+        )
+    except claude_auth.ClaudeAuthError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+
+
+@router.post("/agent-auth/{profile_id}/login/{session_id}/code")
+async def submit_agent_login_code(
+    request: Request, profile_id: str, session_id: str, body: AgentLoginCodeRequest
+):
+    """Finish a login with the code the authorization page showed."""
+    auth, profile, command, identity = await _claude_target(request, profile_id)
+    try:
+        await claude_auth.submit_code(
+            profile_id=profile_id, session_id=session_id, owner_id=auth.user_id, code=body.code
+        )
+    except claude_auth.ClaudeAuthError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    invalidate_agent_detection_cache(request.app.state)
+    invalidate_model_cache(request.app.state)
+    return await _claude_auth_payload(profile, command, identity)
+
+
+@router.delete("/agent-auth/{profile_id}/login/{session_id}")
+async def cancel_agent_login(request: Request, profile_id: str, session_id: str):
+    auth, _, _, _ = await _claude_target(request, profile_id)
+    try:
+        claude_auth.cancel_login(profile_id=profile_id, session_id=session_id, owner_id=auth.user_id)
+    except claude_auth.ClaudeAuthError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    return {"ok": True}
 
 
 # ── Connections ──────────────────────────────────────────────
