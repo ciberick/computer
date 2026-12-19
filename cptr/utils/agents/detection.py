@@ -68,7 +68,7 @@ class AgentDetection:
     message: str | None = None
     models: list[str] | None = None
     # Per model id, what the agent itself reports beyond the id: `display_name`, and
-    # `effort_levels` (a list, empty when the model takes none). Claude Code and Cursor fill it;
+    # `effort_levels` (a list, empty when the model takes none). Claude Code, Codex and Cursor fill it;
     # Cursor adds `effort_default`, `fast_default`, `context_options` and `context_default`.
     model_details: dict[str, dict[str, Any]] | None = None
 
@@ -383,7 +383,15 @@ async def detect_profile(profile: dict[str, Any], refresh: bool = False) -> Agen
                 "Check `codex login` and the server log.",
                 [],
             )
-        return AgentDetection("ready", command, version, None, models)
+        key = (command, str(profile.get("home") or "") or None, version)
+        return AgentDetection(
+            "ready",
+            command,
+            version,
+            None,
+            models,
+            model_details=_codex_details_cache.get(key) or None,
+        )
 
     if profile.get("agent") == "cursor":
         about = await _probe_cursor_about(command, profile)
@@ -527,7 +535,22 @@ def _claude_models_for_version(version: str | None) -> list[str]:
 # on a busy host that start can outlast the timeout, and a probe that came back empty used to drop
 # Codex from the picker until the next detection happened to be luckier.
 _codex_models_cache: dict[tuple[str, str | None, str | None], list[str]] = {}
+# Kept beside the ids, under the same key, so a list served from the cache keeps its levels.
+_codex_details_cache: dict[tuple[str, str | None, str | None], dict[str, dict[str, Any]]] = {}
 CODEX_PROBE_TIMEOUT_SECONDS = 12
+
+
+def _codex_model_details(item: dict[str, Any]) -> dict[str, Any]:
+    """What a `model/list` row says the picker can offer. Empty for a CLI that does not say."""
+    efforts = item.get("supportedReasoningEfforts")
+    if not isinstance(efforts, list):
+        return {}
+    levels = [
+        level
+        for entry in efforts
+        if isinstance(entry, dict) and isinstance(level := entry.get("reasoningEffort"), str)
+    ]
+    return {"effort_levels": levels}
 
 
 async def _probe_codex_models(
@@ -544,6 +567,7 @@ async def _probe_codex_models(
     try:
         await asyncio.wait_for(client.start(), timeout=CODEX_PROBE_TIMEOUT_SECONDS)
         models: list[str] = []
+        details: dict[str, dict[str, Any]] = {}
         cursor: str | None = None
         while True:
             response = await asyncio.wait_for(
@@ -557,12 +581,15 @@ async def _probe_codex_models(
             for item in data:
                 if isinstance(item, dict) and isinstance(item.get("model"), str):
                     models.append(item["model"])
+                    if row := _codex_model_details(item):
+                        details[item["model"]] = row
             next_cursor = result.get("nextCursor") if isinstance(result, dict) else None
             cursor = next_cursor if isinstance(next_cursor, str) and next_cursor else None
             if not cursor:
                 break
         if models:
             _codex_models_cache[key] = models
+            _codex_details_cache[key] = details
             return models
         logger.warning("Codex model/list returned no models; using the last list if there is one")
     except Exception as exc:  # noqa: BLE001 - detection reports it as a status.
