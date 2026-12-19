@@ -36,6 +36,10 @@ CODEX_OVERLOAD_RETRY_DELAYS = (5.0, 15.0, 45.0)
 logger = logging.getLogger(__name__)
 
 
+class CodexTransportError(RuntimeError):
+    """The pipe to the app-server is gone, as opposed to the server answering with an error."""
+
+
 class CodexAppServer:
     def __init__(
         self,
@@ -58,6 +62,8 @@ class CodexAppServer:
         self.stderr_tail: deque[str] = deque(maxlen=20)
         self.approval_mode = "auto"
         self.next_id = 1
+        # Why nothing can be read any more, once that is so.
+        self.dead: str | None = None
 
     async def start(self) -> None:
         self.proc = await asyncio.create_subprocess_exec(
@@ -101,6 +107,9 @@ class CodexAppServer:
         self.pending.clear()
 
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        # With the reader gone no answer would ever be read, and the wait would never end.
+        if self.dead:
+            raise CodexTransportError(self.dead)
         request_id = self.next_id
         self.next_id += 1
         loop = asyncio.get_running_loop()
@@ -155,10 +164,12 @@ class CodexAppServer:
         finally:
             if reader_error:
                 message = f"Codex app-server transport error: {reader_error}"
+                self.dead = message
                 self._fail_pending(message)
                 await self.events.put({"method": "transport/error", "params": {"message": message}})
             else:
                 message = self._exit_message()
+                self.dead = message
                 self._fail_pending(message)
                 await self.events.put({"method": "process/exited", "params": {"message": message}})
 
@@ -242,7 +253,7 @@ class CodexAppServer:
     def _fail_pending(self, message: str) -> None:
         for future in self.pending.values():
             if not future.done():
-                future.set_exception(RuntimeError(message))
+                future.set_exception(CodexTransportError(message))
         self.pending.clear()
 
     def _exit_message(self) -> str:
@@ -326,21 +337,30 @@ async def _open_thread(
     client: CodexAppServer,
     thread_params: dict[str, Any],
     resume_state: dict[str, Any] | None,
-) -> str | None:
+) -> tuple[str | None, bool]:
+    """The thread to run the turn in, and whether it is the chat's own, resumed."""
     thread_id = _resume_thread_id(resume_state)
+    resumed = False
+    response: dict[str, Any] | None = None
     if thread_id:
         try:
             response = await client.request(
-                "thread/resume", {"threadId": thread_id, **thread_params}
+                "thread/resume",
+                # Without this the reply carries the whole conversation, generated images and
+                # all, in one message. Past the reader's limit, the chat could never go on.
+                {"threadId": thread_id, "excludeTurns": True, **thread_params},
             )
-        except RuntimeError:
-            response = await client.request("thread/start", thread_params)
-    else:
+            resumed = True
+        except CodexTransportError:
+            raise
+        except RuntimeError as exc:
+            logger.warning("Codex could not resume thread %s: %s", thread_id, exc)
+    if response is None:
         response = await client.request("thread/start", thread_params)
 
     thread = response.get("result", {}).get("thread", {})
     value = thread.get("id") if isinstance(thread, dict) else None
-    return value if isinstance(value, str) and value else None
+    return (value if isinstance(value, str) and value else None), resumed
 
 
 def _tool_from_item_event(method: str, params: dict[str, Any]) -> AgentToolUpdate | None:
@@ -495,12 +515,20 @@ async def run_codex_agent(
         if system_prompt:
             thread_params["developerInstructions"] = system_prompt
 
-        thread_id = await _open_thread(client, thread_params, resume_state)
+        thread_id, resumed = await _open_thread(client, thread_params, resume_state)
         if not thread_id:
             yield AgentError("Codex did not return a thread id")
             return
+        if not resumed and _resume_thread_id(resume_state):
+            # A new thread knows nothing: it gets the chat so far, and the user is told.
+            yield AgentToolUpdate(
+                call_id="codex-new-thread",
+                name="agent_tool",
+                status="completed",
+                arguments={"title": "Codex could not resume: new thread from chat history"},
+            )
 
-        prompt = session_turn_prompt_text(messages, resumed=bool(_resume_thread_id(resume_state)))
+        prompt = session_turn_prompt_text(messages, resumed=resumed)
         turn_input: list[dict[str, Any]] = []
         if prompt:
             turn_input.append({"type": "text", "text": prompt})
