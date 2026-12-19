@@ -285,7 +285,7 @@ wheels = [
 
 [[package]]
 name = "cptr"
-version = "0.9.21+ciberick.15"
+version = "0.9.21+ciberick.16"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
